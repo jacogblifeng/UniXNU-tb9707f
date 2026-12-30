@@ -1,0 +1,124 @@
+name: tb9707f clean-clone repro
+
+# Purpose: record, in public, where a clean checkout of this repository stops.
+# It is not a packaging run: board.toml's [kernel] archives list build-gop-legacy-display.py
+# and build-adreno650.py unconditionally, and neither can run without artifacts that are not
+# in this repository (a historical build/xnu-prelink candidate, and the private ref-gpu fork).
+# The job therefore continues on error, writes the tail of the build log back into the
+# repository as ci-result.md, and uploads whatever it produced.
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tb9707f-repro-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repro:
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          path: UniXNU
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools blacktop/tap/ipsw || true
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc mformat ipsw; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: board inputs for this unit (TB-9707F, 12 GiB, serial 1940782759)
+        working-directory: device
+        run: |
+          sed -i '' -e 's/^size_mib = 112$/size_mib = 90/' board.toml
+          sed -i '' -e 's/^first_lba = 0x2235328$/first_lba = 0x235328/' board.toml
+          sed -i '' -e 's/^dram_size = "0x1c0000000"$/dram_size = "0x2c0000000"/' board.toml
+          grep -n 'size_mib\|first_lba\|last_lba\|dram_size' board.toml
+
+      - name: what is missing before the build starts
+        working-directory: device
+        continue-on-error: true
+        run: |
+          echo '### build/xnu-prelink'
+          ls -la build/xnu-prelink || echo 'absent: build/xnu-prelink/'
+          echo '### ref-gpu default driver path'
+          grep -n "ADRENO650_DRIVER\|ref-gpu" scripts/build-adreno650.py | head -5 || true
+
+      - name: build kernel (expected to stop in the probe archives)
+        working-directory: device
+        continue-on-error: true
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: 73b5de67
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          ./unixnu build kernel -D . -j 4 > "$RUNNER_TEMP/build.log" 2>&1
+          code=$?
+          echo "KERNEL_EXIT=$code" | tee -a "$RUNNER_TEMP/build.log"
+          tail -c 160000 "$RUNNER_TEMP/build.log"
+
+      - name: package (only if the kernel step got past the archives)
+        working-directory: device
+        continue-on-error: true
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: 73b5de67
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          if ! grep -q 'KERNEL_EXIT=0' "$RUNNER_TEMP/build.log" 2>/dev/null; then
+            echo 'skipped: kernel step did not succeed' | tee -a "$RUNNER_TEMP/build.log"
+            exit 0
+          fi
+          scripts/package.sh --os 17 >> "$RUNNER_TEMP/build.log" 2>&1
+          echo "PACKAGE_EXIT=$?" | tee -a "$RUNNER_TEMP/build.log"
+
+      - name: publish result into the repository
+        if: always()
+        run: |
+          {
+            echo '# tb9707f clean-clone repro'
+            echo
+            echo "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            echo '```'
+            if [ -f "$RUNNER_TEMP/build.log" ]; then
+              tail -n 150 "$RUNNER_TEMP/build.log"
+            else
+              echo 'no build log'
+            fi
+            echo '```'
+          } > device/ci-result.md
+          cd device
+          git config user.name  'tb9707f-repro'
+          git config user.email 'repro@users.noreply.github.com'
+          git add ci-result.md
+          git commit -m 'ci: clean-clone repro result' || true
+          git push || true
+
+      - name: images
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-17
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/tb9707f/*/*/boot/boot.img
+            UniXNU/out/tb9707f/*/*/payload/payload.img
+            UniXNU/out/tb9707f/*/*/kernel/kernel.macho
+            UniXNU/out/tb9707f/*/*/package.manifest.json
