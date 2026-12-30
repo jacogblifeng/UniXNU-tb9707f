@@ -53,20 +53,22 @@ jobs:
         working-directory: device
         continue-on-error: true
         run: |
-          echo '### build/xnu-prelink'
-          ls -la build/xnu-prelink || echo 'absent: build/xnu-prelink/'
+          for d in ../UniXNU/build/xnu-prelink build/xnu-prelink; do
+            echo "### $d"
+            ls -la "$d" 2>/dev/null || echo "absent: $d"
+          done
           echo '### ref-gpu default driver path'
-          grep -n "ADRENO650_DRIVER\|ref-gpu" scripts/build-adreno650.py | head -5 || true
+          grep -n 'ADRENO650_DRIVER\|ref-gpu' scripts/build-adreno650.py | head -5 || true
 
       - name: build kernel (expected to stop in the probe archives)
-        working-directory: device
+        working-directory: UniXNU
         continue-on-error: true
         env:
           UNIXNU_UNIQUE_CHIP_ID: 73b5de67
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set +e
-          ./unixnu build kernel -D . -j 4 > "$RUNNER_TEMP/build.log" 2>&1
+          python3 ./unixnu build kernel -D ../device -j 4 > "$RUNNER_TEMP/build.log" 2>&1
           code=$?
           echo "KERNEL_EXIT=$code" | tee -a "$RUNNER_TEMP/build.log"
           tail -c 160000 "$RUNNER_TEMP/build.log"
